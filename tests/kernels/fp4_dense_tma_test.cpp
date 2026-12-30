@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // tests/kernels/fp4_dense_tma_test.cpp - the TMA dense W4A4 product (prefill::fp4_dense) against a double-precision
 // reference over the same quantized codes and scales: the plain product, the Add epilogue and the SwiGLU product; a
 // token's row is the same bits at 1, 1000 and 1100 tokens.  --bench: TFLOP/s at the Qwen3.8-27B MLP shapes against the
@@ -178,6 +179,13 @@ int main(int argc, char** argv) {
     const float scales[2] = {sg, su};
 
     uint8_t *dwg = dev_copy(wg.bytes), *dwu = dev_copy(wu.bytes);
+    if (std::getenv("WG_TILED")) {   // the codes in tiles (nvfp4p::tile_codes)
+        void* t;
+        ck(cudaMalloc(&t, (size_t) R * K / 2), "malloc tiles");
+        for (uint8_t* w : {dwg, dwu}) np::tile_codes(w, R, K, t, nullptr);
+        ck(cudaDeviceSynchronize(), "tile");
+        cudaFree(t);
+    }
     float* dx = dev_copy(x);
     float* dsc = dev_copy(std::vector<float>(scales, scales + 2));
     void* act;

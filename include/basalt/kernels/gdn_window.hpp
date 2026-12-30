@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // include/basalt/kernels/gdn_window.hpp - the gated delta-net (GDN) block of a decode window, and its commit.
 //
 //   dec_gdn_rec      conv1d + SiLU + q/k L2 norm, the alpha/beta gates, the delta-rule recurrence over the
@@ -90,6 +91,14 @@ static_assert(sizeof(SegRow) == 40, "SegRow size");
 struct SegDst {
     float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr;
 };
+/// Rows a segment has kept but not yet replayed into its state (gdn_defer_rows): h, gate and beta of layer 0, row t at
+/// t * C / t * h_v, layer l's at the offsets the launch passes.  The recurrence replays them over the state it loaded
+/// before its own rows, bitwise the commit of those rows; with `write` it also stores the state after them.
+constexpr int kPendRows = 16;
+struct SegPend {
+    const float *h = nullptr, *gate = nullptr, *beta = nullptr;
+    int32_t n = 0, write = 0;
+};
 /// dec_gdn_rec over a segmented window: each segment's tokens from its own state (the layer's at rows[].gdn +
 /// state_off), one launch for all n_rows window rows; a.state is unused.  max_n: the most rows a segment holds (at
 /// most kSegMaxT).  Every output is the segment's own dec_gdn_rec's, bitwise.  With `dst` (one entry per entry of
@@ -102,7 +111,8 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
 /// clusters, so several segments run in one wave), then dec_gdn_rec_norm over those rows.  a.o: the raw output, laid out
 /// as y (it may be a.y: each value is read and then written by one thread).
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
-                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates);
+                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates,
+                           const SegPend* pend = nullptr, size_t pend_c = 0, size_t pend_hv = 0);
 /// The gates of rows [0, n_tok) and every value head (a.nk = 0): alpha [n_tok][h_v] at `gates`, then beta, the values
 /// the recurrence kernels compute.  Reads a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a only.
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);
@@ -132,8 +142,21 @@ struct GdnCommitLayers {
     // gdn_commit_layers_dyn / gdn_commit_lazy: layer l's word at in_place[l], nonzero when its window wrote the state and
     // conv history after its rows in place (mid_chain's one-row window), its items then passing; null: none did
     const int32_t* in_place = nullptr;
+    int state_only = 0;   // the states alone (gdn_defer_rows already moved the conv history)
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);
+
+/// A batch window's kept rows put aside instead of committed: per entry and layer the conv history takes the first n
+/// rows, and (h non-null) their k and v channels, gates and betas go to the segment's pending rows.  Source rows at
+/// l * src_rows * C (or h_v), pending rows at l * kPendRows * C (or h_v).
+struct SegDefer {
+    float* state = nullptr;              // layer 0's
+    const float *qkv = nullptr, *src_h = nullptr, *src_gate = nullptr, *src_beta = nullptr;
+    float *h = nullptr, *gate = nullptr, *beta = nullptr;   // where the first of them goes
+    int32_t n = 0, pad = 0;
+};
+void gdn_defer_rows(const SegDefer* segs, int S, int n_layers, size_t state_stride, int src_rows, int C, int h_k, int h_v,
+                    void* stream);
 
 }  // namespace basalt::kernels

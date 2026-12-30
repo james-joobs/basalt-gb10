@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // include/basalt/model/adapter.hpp - the seam between the shared engine and one model.
 //
 // Shared code (core, kernels, tiers, cache, server) sees a model only through `ModelDesc` and this interface.
@@ -147,6 +148,8 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// No later logit access or resampling is required for this window.
+    bool transient_logits = false;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`

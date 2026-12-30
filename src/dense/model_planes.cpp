@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/dense/model_planes.cpp - the dense stack's weights in the forms decode windows read: the block drafter's matrices and a
 // routed-expert model's dense matrices as planes on the window gemm.
 #include "internal.hpp"
@@ -7,6 +8,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <initializer_list>
 #include <string>
@@ -108,6 +110,33 @@ bool decode_drafter(Model& m, std::string& err) {
         }
     }
     for (Linear& l : bd.fc) ok = ok && copy(l);
+    // On a GPU that shares the host's memory the drafter scores an NVFP4 copy of the F8 head: a bit over half the bytes, the
+    // drafts' precision only (the target model checks every draft against the head as stored).
+    if (const Linear& hd = m.w.head; ok && shared_memory_batches(m) && hd.type == kTypeF8 && hd.row_scales) {
+        const char* e = std::getenv("BASALT_DRAFT_HEAD");   // 0: the head as stored
+        const int64_t nv = hd.rows > kDraftVocab ? kDraftVocab : m.g.n_vocab;   // draft_vocab
+        if (!(e != nullptr && e[0] == '0') && nv <= hd.rows && kernels::nvfp4p::fits(nv, hd.cols) && hd.cols % 256 == 0) {
+            void *p = nullptr, *sc = nullptr;
+            ok = cudaMalloc(&p, kernels::nvfp4p::bytes(nv, hd.cols)) == cudaSuccess && cudaMalloc(&sc, 16) == cudaSuccess;
+            if (p) m.owned.push_back(p);
+            if (sc) m.owned.push_back(sc);
+            const void* w = hd.w;
+            const float* rs = hd.row_scales;
+            const int64_t cols = hd.cols;
+            if (ok) {
+                steps.push_back([=](void*) {
+                    kernels::nvfp4p::from_f8(w, rs, nv, cols, p, (float*) sc, nullptr);
+                    return true;
+                });
+                m.block_head = hd;
+                m.block_head.w = p;
+                m.block_head.rows = nv;
+                m.block_head.type = kTypeNvfp4Planes;
+                m.block_head.scale = (const float*) sc;
+                m.block_head.row_scales = nullptr;
+            }
+        }
+    }
     if (!ok) {
         err = m.o.arch + ": laying out the block drafter for decode windows failed";
         return false;
@@ -138,6 +167,7 @@ bool decode_drafter(Model& m, std::string& err) {
         need({&D.gate, &D.up});
     }
     for (const Linear& l : bd.fc) need({&l});
+    if (m.block_head.w) need({&m.block_head});
     if (need_p > m.ws.w8.partial_floats || need_t > m.ws.w8.tickets_n) {
         void *p = nullptr, *t = nullptr;
         if (cudaMalloc(&p, std::max<size_t>(need_p, 1) * 4) != cudaSuccess || cudaMalloc(&t, need_t * 4) != cudaSuccess ||

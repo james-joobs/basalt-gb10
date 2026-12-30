@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/dense/session_state.cpp - a dense session's state out of the forward: the running state's checkpoints, the cells'
 // save and restore, and the KV pool's growth and trim.
 #include "session_internal.hpp"
@@ -13,6 +14,7 @@ Result Session::running_state(int64_t pos, bool save, core::RunningState& s) {
         s.head.assign((const uint8_t*) head, (const uint8_t*) head + sizeof head);
     } else {
         if (!join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
+        st_.gp_n = 0;   // the state they belong to is replaced
         s.head.assign(kHeadBytes, 0);
     }
     s.regions.clear();
@@ -108,6 +110,7 @@ void Session::kv_trim(int64_t positions) {
     const core::OnDevice on(m_.dev);
     if (positions <= 0 && !st_.pooled.empty()) {
         if (!join_commit() || !sync_chain(st_)) return;
+        st_.gp_n = 0;
         drop_graphs(st_);
     }
     st_.pooled.trim(positions, m_.kv_pool);

@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/prefill/fp4_dense.cu - see include/basalt/prefill/fp4_dense.hpp.
 // The tile structure follows Infernix's nvfp4_a4_tma_kernel (src/ops/linear/nvfp4/nvfp4_a4_tma.cuh, nvfp4_schedule.cuh,
 // src/ops/common/mbarrier.cuh, mma.cuh): TMA loads into a mbarrier full/empty pipeline, a producer warpgroup beside
@@ -12,6 +13,7 @@
 // stores write it out, so no thread waits on a load or a store of its own; the tile's token scales are copied into
 // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 
 #include "basalt/kernels/silu.cuh"
 
@@ -144,6 +146,7 @@ struct Params {
     float* q_gs;
     const float* q_g;
     int q_cols;
+    int tiled;            // bit b: matrix b's codes are in tiles (nvfp4p::tile_codes)
 };
 static_assert(offsetof(Params, a_codes) % 64 == 0 && sizeof(TmaDesc) % 64 == 0, "descriptors sit on the map boundary");
 
@@ -233,8 +236,12 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                 tma_load_2d(sh.a_codes[stage], a_codes_map, kt * 64, token_begin, &sh.full[stage]);
 #pragma unroll
                 for (int b = 0; b < branches; ++b)
-                    tma_load_2d(sh.b_codes[stage] + b * loaded_rows * 64, b_codes_map[b], kt * 64, row_begin,
-                                &sh.full[stage]);
+                    if ((p.tiled >> b) & 1)   // the box's half of a 128-row tile (rows swizzle as in the plain codes)
+                        tma_load_2d(sh.b_codes[stage] + b * loaded_rows * 64, b_codes_map[b], (kt & 1) * 64,
+                                    (row_begin >> 7) * (K / 2) + (kt >> 1) * 128 + (row_begin & 127), &sh.full[stage]);
+                    else
+                        tma_load_2d(sh.b_codes[stage] + b * loaded_rows * 64, b_codes_map[b], kt * 64, row_begin,
+                                    &sh.full[stage]);
                 if (load_scales) {
                     const int scale_tile = tok_tile * (K / 256) + kt / 2;
                     tma_load_2d(sh.a_scale4[(kt / 2) % kScaleSlots], a_scales_map, 0, scale_tile * 16, &sh.full[stage]);
@@ -722,7 +729,11 @@ template <bool SWIGLU, bool ADD, bool BF = false, bool F32 = false> void launch(
     const void* w[2] = {w0, w1};
     for (int b = 0; b < (SWIGLU ? 2 : 1); ++b) {
         const uint8_t* wb = (const uint8_t*) w[b];
-        p.b_codes[b] = map_2d(wb, K / 2, rows, K / 2, 64, loaded_rows, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "weight codes");
+        const bool tl = kernels::nvfp4p::codes_tiled(wb);
+        const uint64_t cw = tl ? 128 : (uint64_t) K / 2;
+        if (b == 0) p.tiled = 0;
+        p.tiled |= (int) tl << b;
+        p.b_codes[b] = map_2d(wb, cw, (uint64_t) rows * (K / 2) / cw, cw, 64, loaded_rows, CU_TENSOR_MAP_SWIZZLE_64B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "weight codes");
         p.b_scales[b] = map_2d(wb + rows * K / 2, 16, (uint64_t) rows * K / 256, 16, 16, 64, CU_TENSOR_MAP_SWIZZLE_NONE,
                                CU_TENSOR_MAP_L2_PROMOTION_NONE, "weight scales");
     }

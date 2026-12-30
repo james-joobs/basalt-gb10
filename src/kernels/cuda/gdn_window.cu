@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/kernels/cuda/gdn_window.cu - see include/basalt/kernels/gdn_window.hpp: the recurrence stage.
 //
 // Built with the flags of verify_kernels.cu, whose kernels it fuses: gdn_conv_l2_multi (conv1d + SiLU + q/k L2
@@ -697,11 +698,13 @@ struct SegRecSmem {
     float v[MAXT][32];
     float red_kv[2][RG][32], red_o[2][RG][32];
     float g[MAXT], b[MAXT], gt[MAXT];
+    float pk[kPendRows][S], pv[kPendRows][32], pg[kPendRows], pb[kPendRows];   // the segment's pending rows
 };
 template<int MAXT>
 __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
                                                              const SegDst* dst, size_t off_c, size_t off_hv,
-                                                             const float* gates, int n_tok) {
+                                                             const float* gates, int n_tok, const SegPend* pend,
+                                                             size_t pend_c, size_t pend_hv) {
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     __shared__ SegRecSmem<MAXT> sm;
@@ -716,6 +719,42 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
 #pragma unroll
     for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
     if (a.early_trigger) pdl_launch_dependents();   // the norm may launch
+    // the rows kept since the state was last written, replayed beside the kernels before this one: the commit's sums
+    // (gdn_commit.cuh) in its order
+    if (pend != nullptr) {
+        const SegPend p = pend[blockIdx.y];
+        const int P = p.n < kPendRows ? p.n : kPendRows;
+        if (P > 0) {
+            const float *ph = p.h + pend_c, *pga = p.gate + pend_hv, *pbe = p.beta + pend_hv;
+            const int pk = qk + qh * S + tid, pv = 2 * qk + gh * S + rank * 32 + lane;
+            if (tid < P) { cp_async4(&sm.pg[tid], pga + (size_t) tid * a.h_v + gh); cp_async4(&sm.pb[tid], pbe + (size_t) tid * a.h_v + gh); }
+            for (int t = 0; t < P; ++t) {
+                cp_async4(&sm.pk[t][tid], ph + (size_t) t * C + pk);
+                if (rg == t % RG) cp_async4(&sm.pv[t][lane], ph + (size_t) t * C + pv);
+            }
+            cp_async_wait();
+            __syncthreads();
+            for (int t = 0; t < P; ++t) {
+                const int u = t & 1;
+                const float g = __expf(sm.pg[t]);
+                float kv = 0.0f;
+#pragma unroll
+                for (int i = 0; i < RPG; ++i) kv = fmaf(s[i], sm.pk[t][rg * RPG + i], kv);
+                sm.red_kv[u][rg][lane] = kv;
+                __syncthreads();
+                const float kv_col = sm.red_kv[u][0][lane] + sm.red_kv[u][1][lane] + sm.red_kv[u][2][lane] + sm.red_kv[u][3][lane];
+                const float delta = (sm.pv[t][lane] - g * kv_col) * sm.pb[t];
+#pragma unroll
+                for (int i = 0; i < RPG; ++i) s[i] = fmaf(g, s[i], sm.pk[t][rg * RPG + i] * delta);
+            }
+            __syncthreads();   // the rows below use the same reduction buffers
+            if (p.write) {
+                float* sb = const_cast<float*>(base);
+#pragma unroll
+                for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
+            }
+        }
+    }
     pdl_wait();
     const float* ga = gates + (size_t) r.row0 * a.h_v;
     if (tid < T) { cp_async4(&sm.g[tid], ga + (size_t) tid * a.h_v + gh); cp_async4(&sm.b[tid], ga + ((size_t) n_tok + tid) * a.h_v + gh); }
@@ -957,7 +996,8 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
 }
 
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
-                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
+                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates, const SegPend* pend,
+                           size_t pend_c, size_t pend_hv) {
     if (n_rows < 1 || max_n < 1 || max_n > kSegMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o || !gates ||
         !dec_gdn_rec_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
         basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
@@ -968,7 +1008,7 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
         launch_pdl(conv, dim3((unsigned) (a.h_k + a.h_v), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv,
                    gates, n_tok);
         launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv, gates,
-                   n_tok);
+                   n_tok, pend, pend_c, pend_hv);
     };
     if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2>);
     else if (max_n <= 4) launch(seg_conv_kernel<4>, rec_split_seg_kernel<4>);

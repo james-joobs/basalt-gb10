@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // include/basalt/kernels/gdn_commit.cuh - the GDN commit's device code (no kernels): the conv history and the
 // recurrent state replayed over a window's accepted rows, from the rows dec_gdn_rec stored (gdn_window.hpp).
 // Shared by the plain commit (src/kernels/cuda/gdn_commit.cu) and the commit variants a model schedules itself.
@@ -119,7 +120,7 @@ __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int
         if (next_state) commit_pre_load(a, per_layer, n, in, nxt);
         if (cur_state) {
             commit_pre_run(a, per_layer, n, i, cur);
-        } else {
+        } else if (a.state_only == 0) {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
                               a.qkv + (size_t) l * a.h_stride, a.C, n,

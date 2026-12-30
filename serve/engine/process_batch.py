@@ -1,6 +1,8 @@
+# Modified by the basalt-gb10 contributors.
 """A batched run: several requests decoded together in the engine's slots."""
 from __future__ import annotations
 
+import os
 import queue
 import time
 
@@ -321,6 +323,15 @@ class EngineBatch:
                         while not self.slot_q[slot].empty():
                             self.slot_q[slot].get_nowait()
                         with self.slot_cv:              # another request waits to be admitted: the engine waits for it
+                            # Opt-in coalescing for the first admission of a burst.
+                            if (not out and self.info.get("continuous") and self.batch > 1
+                                    and sum(self.slot_busy) == 1 and os.getenv("BASALT_GB10_JOIN") == "1"
+                                    and os.getenv("BASALT_GB10") != "0"):
+                                if not self.waiting:
+                                    self.slot_cv.wait_for(lambda: self.waiting or cancel.is_set(), timeout=0.006)
+                                if self.waiting:
+                                    self.slot_cv.wait_for(lambda: self.waiting >= self.batch - 1 or cancel.is_set(),
+                                                          timeout=0.025)
                             # A peer handing its prompt to the engine has not joined _take_control yet.
                             # Include it in the first admission without delaying a lone request.
                             incoming = (not out and self.info.get("continuous") and self.batch > 1

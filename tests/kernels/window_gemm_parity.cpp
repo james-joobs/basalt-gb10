@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // tests/kernels/window_gemm_parity.cpp - a decode window's products (window_gemm.hpp) at Qwen3.8-27B widths, FP8 E4M3 and
 // NVFP4 planes: against a double-precision reference on the fp16-packed activations, each row of a window bitwise the
 // same whatever the window's rows (1..16) and whatever the other rows hold, the Add, AddBf16 and SwiGLU epilogues, a call of
@@ -703,6 +704,15 @@ uint64_t fnv(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
     for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
     return h;
 }
+// WG_TILED=1: the NVFP4 matrices of --hashes and the benches in code tiles
+void tile(wg::Format f, uint8_t* w, int64_t rows, int64_t K) {
+    if (f != wg::Format::Nvfp4 || !std::getenv("WG_TILED")) return;
+    void* t;
+    cudaMalloc(&t, (size_t) rows * K / 2);
+    basalt::kernels::nvfp4p::tile_codes(w, rows, K, t, nullptr);
+    cudaDeviceSynchronize();
+    cudaFree(t);
+}
 void hashes() {
     struct H { wg::Format fmt; int64_t rows, K; int n; wg::Epilogue epi; const char* name; };
     const H hs[] = {{wg::Format::Nvfp4, 8704, 6656, 1, wg::Epilogue::Store, "fp4 qgkv"},
@@ -732,6 +742,7 @@ void hashes() {
                 for (size_t j = (size_t) h.rows * h.K; j < m.bytes.size(); j += 2) { m.bytes[j] = (uint8_t) rng(); m.bytes[j + 1] = 0x20; }
             }
             dw.push_back(up(mats.back().bytes));
+            tile(h.fmt, dw.back(), h.rows, h.K);
         }
         std::vector<float> x((size_t) R * h.K);
         for (auto& v : x) v = nd(rng);
@@ -775,16 +786,18 @@ void hashes() {
             std::printf(" %d:%016llx", T, (unsigned long long) hv);
         }
         std::printf("\n");
-        for (auto p : dw) cudaFree(p);
+        for (auto p : dw) { basalt::kernels::nvfp4p::forget_tiled(p); cudaFree(p); }
         cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y16); cudaFree(d_h); cudaFree(d_sc);
     }
 }
 
 // Muse Glimmer's four layer products at T rows, back to back over 16 layers' random weights (more than L2), for
 // `seconds`: us per layer (a card at its power cap runs at the clock this load sets).
-void bench_layer(int T, double seconds) {
+void bench_layer(int T, double seconds, bool q27 = false) {
     struct M { int64_t rows, K; bool swiglu; };
-    const M ms[] = {{8704, 6656, false}, {6656, 4096, false}, {19968, 6656, true}, {6656, 19968, false}};
+    const M gl[] = {{8704, 6656, false}, {6656, 4096, false}, {19968, 6656, true}, {6656, 19968, false}};
+    const M qw[] = {{16384, 5120, false}, {5120, 6144, false}, {17408, 5120, true}, {5120, 17408, false}};
+    const auto& ms = q27 ? qw : gl;
     constexpr int L = 16;
     std::vector<uint8_t*> w;
     std::vector<wg::Call> calls;
@@ -811,6 +824,7 @@ void bench_layer(int T, double seconds) {
                 uint8_t* d;
                 cudaMalloc(&d, wb);
                 cudaMemcpy(d, hw.data(), wb, cudaMemcpyHostToDevice);
+                tile(wg::Format::Nvfp4, d, m.rows, m.K);
                 w.push_back(d);
                 c.m[j] = {d, m.rows, nullptr, j == 0 ? d_y : nullptr, m.rows};
             }
@@ -858,8 +872,8 @@ int main(int argc, char** argv) {
         hashes();
         return 0;
     }
-    if (argc > 1 && std::strcmp(argv[1], "--bench-layer") == 0) {   // T, seconds
-        bench_layer(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atof(argv[3]) : 10.0);
+    if (argc > 1 && std::strcmp(argv[1], "--bench-layer") == 0) {   // T, seconds, 27
+        bench_layer(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atof(argv[3]) : 10.0, argc > 4);
         return 0;
     }
     if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights, a solo window

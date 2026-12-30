@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
@@ -67,6 +68,8 @@ struct BatchTable {
     kernels::SegRow first[kBatch];   // per segment its first row's entry, and where its GDN rows go
     kernels::SegDst sdst[kBatch];
     kernels::AttnBatchMeta ameta;
+    kernels::SegPend pend[kBatch];     // per segment its kept rows not yet in its state
+    kernels::SegDefer defer[kBatch];   // decode_kept's table
 };
 
 /// The decode window's scratch (Model::rows rows).
@@ -194,6 +197,7 @@ public:
     cudaEvent_t pre_in = nullptr, pre_out = nullptr;
     cudaEvent_t pace[2] = {};                    // a paced chunk's last two slices of layers
     int lb = 0, le = 0;                          // the layers this card runs: [lb, le)
+    bool integrated = false;                     // the card shares the host's memory (set at load)
     int n_gdn = 0, n_attn = 0;                   // the GDN and attention layers among them
     std::vector<int> gdn_index, attn_index;      // per layer: its index among the card's GDN or attention layers (-1)
     // the batch windows' graphs, one per composition (model/batch_driver.hpp captures them on one card; a layer split's
@@ -213,8 +217,10 @@ public:
     std::unique_ptr<vision::Mmproj> mmproj;
     std::unique_ptr<vision::CudaEncoder> encoder;
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
+    Linear block_head;                           // the block drafter's head rows (draft_vocab) likewise, on a GPU that shares the host's memory
     Linear mtp_head;                             // the MTP drafter's head rows (mtp_vocab) as NVFP4 planes, when made (w null: none)
     std::vector<void*> owned;                    // device buffers the model allocated (Q8 plane copies, a wider workspace)
+    std::vector<const void*> tiled;              // NVFP4 matrices whose codes are in tiles (attach_drafter)
     std::vector<std::function<bool(void*)>> drafter_steps;   // bd_dec's forms, made once the weights have landed (attach_drafter)
     size_t drafter_tmp = 0;                      // the scratch they go through
     void* enc_arena = nullptr;
@@ -267,6 +273,10 @@ struct SessionState {
     bool alt_ready = false;
     bool state_written = false;                  // a batch window of one row wrote its state in place: the commit is the conv history's
     size_t gdn_floats = 0;                       // per layer
+    // kept rows of batch windows not yet in gdn (gdn_defer_rows): the next batch windows replay them over the state they
+    // read, and one of them writes it once the rows run out; every other reader folds them in first (Session::fold_pending)
+    float *gp_h = nullptr, *gp_gate = nullptr, *gp_beta = nullptr;   // [n_gdn][kPendRows][C or h_v]
+    int gp_n = 0;
     std::vector<uint16_t*> kc, vc;               // per attention layer: [cell][n_kv][head_dim] fp16 (null with int8)
     std::vector<kernels::KvInt8> kq;             // per attention layer: the int8 cache ({} with fp16)
     // per attention layer, with K/V streaming: the cells from Options::kv_resident on, in page-locked host memory
@@ -330,6 +340,15 @@ bool split_read(Model& m, SessionState& st, const int32_t* tokens, int n, int64_
 bool split_chunk(Model& m, SessionState& st, const int32_t* tokens, const float* rows, int T, int64_t pos, const int32_t* pos3,
                  std::string& err);
 
+/// Whether batch windows save memory traffic at the cost of a little more arithmetic: on an integrated GPU, whose memory
+/// is about an eighth as fast as a discrete card's, it is what a round waits for.  Kept rows are then replayed instead of
+/// written into the recurrent state every round, the drafter reads its context weights once a round and scores only the
+/// drafts a slot takes, and slots go on drafting however many run.  BASALT_GB10=0 turns it off.
+bool shared_memory_batches(const Model& m);
+/// The most kept rows a session holds back from its recurrent state (0: every batch window's are committed at once).
+constexpr int kDeferRows = 12;
+int gdn_defer_rows_max(const Model& m);
+
 /// Runs a decode window of T rows at cells pos..pos+T-1 (`pos3` [T][3] their rope positions); leaves the logits in
 /// st.logits and the GDN rows for the commit.
 bool forward_window(Model& m, SessionState& st, const int32_t* tokens, int T, int64_t pos, const int32_t* pos3,
@@ -389,8 +408,10 @@ bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::strin
 bool block_draft(Model& m, SessionState& st, int32_t anchor, int64_t pos, int width, std::string& err);
 /// The same pass for S sessions at once (session k's block of widths[k] rows, at least the drafter's block, at most Model::rows
 /// in all), on `stream` (null: the first session's).
+/// `keep` (optional, [S]): the leading drafts of each block that are read; the head and the path run for those alone (the
+/// same drafts: the path goes from the first).
 bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchors, const int64_t* pos, const int* widths, int S,
-                       std::string& err, cudaStream_t stream = nullptr);
+                       std::string& err, cudaStream_t stream = nullptr, const int* keep = nullptr);
 
 /// The drafter over n rows of (hidden, next token) pairs at cells c0..c0+n-1: `hid` device rows [n][n_embd] (main's
 /// normed hidden, or the drafter's own output), `tok` device ids of the tokens after them.  Writes its KV; with
@@ -427,6 +448,10 @@ struct MtpHist {
     bool tail = false;
 };
 bool mtp_history_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::string& err);
+/// block_ctx_window for several sessions at once (`tail` unused): every session's kept rows through one pass of the context's
+/// products, so the drafter's key and value weights are read once, then each session's rows into its own rings.  At most
+/// Model::rows rows in all.  Runs on `s`, which must follow the writes of every st->dacc.
+bool block_ctx_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::string& err);
 /// The drafter's history over a prompt chunk's pairs (n <= kChunk), KV only: hidden rows `hid`, next tokens `tok`
 /// (device ids) or next rows `emb` (device [n][n_embd]).  `pos3` (optional, [n][3]): explicit M-RoPE positions.
 bool mtp_chunk(Model& m, SessionState& st, const float* hid, const int32_t* tok, const float* emb, int n, int64_t c0,

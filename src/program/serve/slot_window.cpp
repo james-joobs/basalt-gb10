@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/program/serve/slot_window.cpp - a batch slot's window: its begin, finish, accept, emit and end, and the slot's end and drop.
 #include "slot_window.hpp"
 #include "batch_plan.hpp"
@@ -121,6 +122,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
+    w.d.transient_logits = sl.lp_top < 0 && !sl.script_guard.on && !sl.guard;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);

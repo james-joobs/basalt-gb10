@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/dense/session_draft.cpp - a dense session's drafts: the block drafter's and the MTP chain's, one session's and a
 // batch's.
 #include "session_internal.hpp"
@@ -174,8 +175,38 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
             for (Session* s : ss) s->join_commit();
         }
     } join_all{ss};
-    for (int i = 0; i < count; ++i)
-        if (Result r = ss[(size_t) i]->settle(pos[i], true); !r.ok()) return r;   // its commit beside the rest
+    const bool shared = shared_memory_batches(m_);
+    if (shared && !m_.split) {
+        // every session's kept rows as one context pass on the first session's stream, after each session's own work
+        if (!done_ && cudaEventCreateWithFlags(&done_, cudaEventDisableTiming) != cudaSuccess) return fail(m_.o.arch + ": no event");
+        const cudaStream_t sc = ss[0]->st_.stream;
+        std::vector<MtpHist> ctx;
+        for (int i = 0; i < count; ++i) {
+            Session& se = *ss[(size_t) i];
+            MtpHist h;
+            se.ctx_out_ = &h;
+            const Result r = se.settle(pos[i], true);   // its commit beside the rest
+            se.ctx_out_ = nullptr;
+            if (!r.ok()) return r;
+            if (h.st != nullptr) ctx.push_back(h);
+            if (i > 0) {
+                cudaEventRecord(done_, se.st_.stream);
+                cudaStreamWaitEvent(sc, done_, 0);
+            }
+        }
+        std::string err;
+        for (size_t a = 0; a < ctx.size();) {
+            size_t b = a;
+            for (int rows = 0; b < ctx.size() && rows + ctx[b].n <= m_.rows; ++b) rows += ctx[b].n;
+            if (!block_ctx_batch(m_, ctx.data() + a, (int) std::max<size_t>(1, b - a), sc, err)) return fail(err);
+            a = std::max(b, a + 1);
+        }
+        cudaEventRecord(done_, sc);
+        for (int i = 1; i < count; ++i) cudaStreamWaitEvent(ss[(size_t) i]->st_.stream, done_, 0);
+    } else {
+        for (int i = 0; i < count; ++i)
+            if (Result r = ss[(size_t) i]->settle(pos[i], true); !r.ok()) return r;   // its commit beside the rest
+    }
     if (max_window() < 2) return {};
     // a slot's next window shares the batch's rows: no more drafts than its share takes
     const int share = std::max(1, std::min(max_window(), m_.rows / count) - 1);
@@ -183,7 +214,7 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
     std::vector<SessionState*> act_sts;
     std::vector<int32_t> act_anchors;
     std::vector<int64_t> act_pos;
-    std::vector<int> act_width;
+    std::vector<int> act_width, act_keep;   // act_keep: the drafts the caller reads (n)
     act_ss.reserve((size_t) count);
     act_sts.reserve((size_t) count);
     act_anchors.reserve((size_t) count);
@@ -200,6 +231,7 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
         act_anchors.push_back(anchors[i]);
         act_pos.push_back(pos[i]);
         act_width.push_back(w);
+        act_keep.push_back(std::clamp(n[i], 1, std::min(share, w - 1)));
     }
     if (act_ss.empty()) return {};
     if (!done_ && cudaEventCreateWithFlags(&done_, cudaEventDisableTiming) != cudaSuccess) return fail(m_.o.arch + ": no event");
@@ -209,7 +241,7 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
     for (int i = 0; i < n_act;) {
         int k = 0, rows = 0;
         while (i + k < n_act && rows + act_width[(size_t) (i + k)] <= m_.rows) rows += act_width[(size_t) (i + k++)];
-        if (!block_draft_batch(m_, act_sts.data() + i, act_anchors.data() + i, act_pos.data() + i, act_width.data() + i, k, err, s0)) {
+        if (!block_draft_batch(m_, act_sts.data() + i, act_anchors.data() + i, act_pos.data() + i, act_width.data() + i, k, err, s0, shared ? act_keep.data() + i : nullptr)) {
             (void) cudaStreamSynchronize(s0);
             (void) cudaGetLastError();
             return fail(err);
@@ -220,7 +252,7 @@ Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* an
     for (int i = 1; i < n_act; ++i) cudaStreamWaitEvent(act_sts[(size_t) i]->stream, done_, 0);
     for (int i = 0; i < count; ++i)
         if (!ss[(size_t) i]->join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
-    for (int i = 0; i < n_act; ++i) act_ss[(size_t) i]->n_draft_ = std::min(share, act_width[(size_t) i] - 1);   // all the block's, as solo
+    for (int i = 0; i < n_act; ++i) act_ss[(size_t) i]->n_draft_ = shared ? act_keep[(size_t) i] : std::min(share, act_width[(size_t) i] - 1);   // all the block's, as solo
     return {};
 }
 

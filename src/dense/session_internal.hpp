@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/dense/session_internal.hpp - a conversation of the dense stack as a model::ModelSession.
 #pragma once
 
@@ -57,6 +58,7 @@ public:
     int first_window_rows() const override { return std::min(kWindow, kernels::kDecMaxT); }   // what the GDN window kernels take
 
     bool copy_drafts() const override { return max_window() > 1; }
+    MtpHist* ctx_out_ = nullptr;    // set by a batched settle: the block drafter's context rows are collected here, not run
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
     int block_width(int n) const;
     // session_draft.cpp
@@ -80,6 +82,14 @@ protected:
 
     const char* batch_name() const override { return m_.o.arch.c_str(); }
     bool batch_ready() const override { return max_window() <= kernels::kSegMaxT; }   // the segmented kernels' rows, not the verify window's
+    int prompt_fold_window() const override {
+        return block_ && !m_.bd_dec.sel_u_scale && max_window() == kernels::kSegMaxT && shared_memory_batches(m_)
+                   ? kernels::kSegMaxT : 1;
+    }
+    int prompt_fold_rows() const override { return prompt_fold_window() > 1 ? kernels::kSegMaxT : 0; }
+    bool prompt_fold_with_company() const override { return prompt_fold_window() > 1; }
+    int64_t prompt_fold_read_limit() const override { return prompt_fold_window() > 1 ? 64 : INT64_MAX; }
+    int64_t prompt_fold_turn_limit() const override { return prompt_fold_window() > 1 ? 48 : 0; }
     int64_t batch_context() const override { return m_.o.max_context; }
     model::BatchShared& batch_shared() override { return m_.batch; }
     cudaStream_t batch_stream() const override { return st_.stream; }
@@ -168,6 +178,9 @@ private:
         return true;
     }
     bool join_commit();
+    Result defer_rows(Session* const* ss, const int* kept, int n);   // decode_kept's rows put aside, in one launch
+    bool pending_buffers();
+    void fold_pending();   // the rows put aside into the state, on the side stream
     Result settle(int64_t pos, bool defer = false);
     Result commit_rows(int n, int T);
     core::HeadRows head_rows() const { return {st_.logits, st_.stream, d_hist_, history_len_, output_row_}; }

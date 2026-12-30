@@ -1,7 +1,10 @@
+// Modified by the basalt-gb10 contributors.
 // src/kernels/cuda/window_gemm.cu - see include/basalt/kernels/window_gemm.hpp: the activation packs, the plan and the
 // dispatch to the kernel instantiations (window_gemm_f8.cu, window_gemm_nvfp4.cu).
 // Adapted from Infernix (Ian Ranson and contributors), Apache-2.0: see THIRD_PARTY_LICENSES.
 #include "window_gemm_kernels.hpp"
+
+#include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -354,16 +357,18 @@ EncodeFn encode_fn() {
 
 // an NVFP4 matrix's codes ([rows][K / 2] bytes) as boxes of 128 bytes x rs rows, swizzled by 128 bytes (cached: the
 // maps of a model's matrices are made once)
-detail::WMap code_map(const Matrix& m, int64_t K, int rs) {
+detail::WMap code_map(const Matrix& m, int64_t K, int rs, bool tiled) {
     static std::mutex mu;
-    static std::map<std::tuple<const void*, int64_t, int64_t, int>, detail::WMap> cache;
-    const auto key = std::make_tuple(m.w, m.rows, K, rs);
+    static std::map<std::tuple<const void*, int64_t, int64_t, int, bool>, detail::WMap> cache;
+    const auto key = std::make_tuple((const void*) m.w, m.rows, K, rs, tiled);
     std::lock_guard<std::mutex> lk(mu);
     if (auto it = cache.find(key); it != cache.end()) return it->second;
     const EncodeFn f = encode_fn();
     if (f == nullptr) refuse("cuTensorMapEncodeTiled is unavailable", Call{});
     CUtensorMap t;
-    const cuuint64_t dim[2] = {(cuuint64_t) (K / 2), (cuuint64_t) m.rows}, str[1] = {(cuuint64_t) (K / 2)};
+    // tiled codes: one column of 128-byte pieces
+    const cuuint64_t w = tiled ? 128 : (cuuint64_t) (K / 2);
+    const cuuint64_t dim[2] = {w, (cuuint64_t) m.rows * (cuuint64_t) (K / 2) / w}, str[1] = {w};
     const cuuint32_t box[2] = {128, (cuuint32_t) rs}, es[2] = {1, 1};
     if (f(&t, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, (void*) const_cast<uint8_t*>(m.w), dim, str, box, es, CU_TENSOR_MAP_INTERLEAVE_NONE,
           CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
@@ -527,9 +532,15 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (k.fn_tm) {
         TmArgs t{};
         t.a = a;
-        for (int i = 0; i < c.n; ++i) t.wmap[i] = code_map(c.m[i], c.K, k.rs);
+        for (int i = 0; i < c.n; ++i) {
+            const bool tl = nvfp4p::codes_tiled(c.m[i].w);
+            t.a.tiled |= (int) tl << i;
+            t.wmap[i] = code_map(c.m[i], c.K, k.rs, tl);
+        }
         launch_pdl(k.fn_tm, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, t);
     } else {
+        for (int i = 0; i < c.n; ++i)
+            if (nvfp4p::codes_tiled(c.m[i].w)) refuse("code tiles on a kernel that reads rows", c);
         launch_pdl(k.fn, dim3((unsigned) grid), dim3((unsigned) k.threads), (size_t) k.smem, (cudaStream_t) stream, a);
     }
     check("window gemm");

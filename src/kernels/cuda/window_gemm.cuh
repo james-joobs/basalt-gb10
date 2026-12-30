@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/kernels/cuda/window_gemm.cuh - the decode window products' kernel for NVFP4, BF16 and Q8 matrices (see
 // include/basalt/kernels/window_gemm.hpp; FP8 runs window_gemm_sliced.cuh).  No kernel is instantiated here.
 //
@@ -49,6 +50,7 @@ struct Args {
     int n;
     int64_t K, part_rows;
     int T, tiles, ks, cps, nchunks, epi;
+    int tiled;             // bit m: matrix m's codes are in tiles (nvfp4p::tile_codes)
     int groups;            // kRows-row groups of the T rows: group j is rows 64j .. 64j + 63, with its own workspace part
     const uint16_t* act;   // bf16 rows
     uint16_t* act_out;     // SwiGLU: h as the next product's bf16 rows ([16][rows]), or null
@@ -232,7 +234,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     uint8_t* sm = st + m * MBP;
                     // (constant indices: the maps stay in the parameter space, as the copy needs)
                     const WMap* map = mat == 0 ? wmap : mat == 1 ? wmap + 1 : wmap + 2;
-                    tma_2d(sm, map, (int) (kc * C::CB), (int) row0, &full[stage]);
+                    // tiled codes: a box is a run of its own, box after box along K (rows r and r & 127 swizzle alike)
+                    if ((a.tiled >> mat) & 1) tma_2d(sm, map, 0, (int) ((row0 >> 7) * 128 * a.nchunks + kc * 128 + (row0 & 127)), &full[stage]);
+                    else tma_2d(sm, map, (int) (kc * C::CB), (int) row0, &full[stage]);
                     bulk_copy(sm + RS * C::CB, a.sp[mat] + ((row0 >> 7) * (a.K / 64) + kc * KB) * 512, KB * 512, &full[stage]);
                 }
             }

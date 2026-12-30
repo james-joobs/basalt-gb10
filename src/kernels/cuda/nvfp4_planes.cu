@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/kernels/cuda/nvfp4_planes.cu - see include/basalt/kernels/nvfp4_planes.hpp.
 #include "basalt/kernels/nvfp4_planes.hpp"
 
@@ -7,6 +8,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdlib>
+#include <mutex>
+#include <unordered_set>
 
 #include "basalt/log.hpp"
 
@@ -219,6 +222,43 @@ void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K
         std::exit(1);
     }
     round_planes(F8Values{(const uint8_t*) codes, row_scales}, rows, K, planes, scale, (cudaStream_t) stream);
+}
+
+namespace {
+// one thread per 16 bytes of the codes
+__global__ void tile_codes_kernel(const uint4* __restrict__ src, int64_t rows, int64_t K, uint4* __restrict__ dst) {
+    const int64_t rp = K / 32, i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // rp: 16-byte pieces per row
+    if (i >= rows * rp) return;
+    const int64_t r = i / rp, c = i - r * rp;
+    dst[(r >> 7) * 128 * rp + (c >> 3) * 1024 + (r & 127) * 8 + (c & 7)] = src[i];
+}
+std::mutex tiled_mu;
+std::unordered_set<const void*>& tiled_set() { static std::unordered_set<const void*> s; return s; }
+}  // namespace
+
+void tile_codes(void* planes, int64_t rows, int64_t K, void* tmp, void* stream) {
+    if (!fits(rows, K) || K % 256 != 0) {
+        basalt::log::error("basalt", "nvfp4p::tile_codes: %lld x %lld", (long long) rows, (long long) K);
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    cudaMemcpyAsync(tmp, planes, scale_offset(rows, K), cudaMemcpyDeviceToDevice, s);
+    tile_codes_kernel<<<(unsigned) ((rows * (K / 32) + 255) / 256), 256, 0, s>>>((const uint4*) tmp, rows, K, (uint4*) planes);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "nvfp4 planes: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    std::lock_guard<std::mutex> lk(tiled_mu);
+    tiled_set().insert(planes);
+}
+bool codes_tiled(const void* planes) {
+    std::lock_guard<std::mutex> lk(tiled_mu);
+    return tiled_set().count(planes) != 0;
+}
+void forget_tiled(const void* planes) {
+    std::lock_guard<std::mutex> lk(tiled_mu);
+    tiled_set().erase(planes);
 }
 
 }  // namespace basalt::kernels::nvfp4p

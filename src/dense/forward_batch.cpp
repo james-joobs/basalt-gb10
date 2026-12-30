@@ -1,6 +1,9 @@
+// Modified by the basalt-gb10 contributors.
 // src/dense/forward_batch.cpp - a batch window of the dense stack: several sessions' rows through the layers in one
 // forward, staged and launched as a graph.
 #include "forward_ops.hpp"
+
+#include <string_view>
 
 namespace basalt::dense {
 
@@ -42,12 +45,23 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
     {
         kernels::PdlScope p(true, cap != cudaStreamCaptureStatusActive);
         kernels::dec_gdn_rec_seg_split(a, b.btab->first, (size_t) gi * gdn_floats, S, max_n, rows, s,
-                                       b.btab->sdst, (size_t) gi * m.rows * C, (size_t) gi * m.rows * g.gdn_v_heads, b.gab);
+                                       b.btab->sdst, (size_t) gi * m.rows * C, (size_t) gi * m.rows * g.gdn_v_heads, b.gab,
+                                       b.btab->pend, (size_t) gi * kernels::kPendRows * C, (size_t) gi * kernels::kPendRows * g.gdn_v_heads);
     }
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
 }
 
 }  // namespace
+
+bool shared_memory_batches(const Model& m) {
+    static const bool off = [] {
+        const char* e = std::getenv("BASALT_GB10");
+        return e != nullptr && std::string_view(e) == "0";
+    }();
+    return !off && !m.split && m.integrated;
+}
+
+int gdn_defer_rows_max(const Model& m) { return shared_memory_batches(m) ? kDeferRows : 0; }
 
 model::GraphLru<core::CapturedGraph>::Key batch_graph_key(const Model& m, const BatchSeg* segs, int S) {
     int max_n = 1;
@@ -131,6 +145,12 @@ void stage_batch(Model& m, const BatchSeg* segs, int S, const int32_t* tokens, c
         tab.first[k] = {st.gdn, rows, 0, T, T, k, (int32_t) segs[k].pos, segs[k].tree ? segs[k].tree->parent : nullptr};
         const size_t C = (size_t) m.g.conv_channels(), HV = (size_t) m.g.gdn_v_heads;
         if (m.n_gdn > 0) tab.sdst[k] = {b.rec_qkv + rows * C, b.rec_h + rows * C, b.rec_gate + rows * HV, b.rec_beta + rows * HV};
+        if (st.gp_n > 0) {
+            // written now when this window's rows might not fit beside them (a one-row segment writes its state itself)
+            const bool write = st.gp_n + T > gdn_defer_rows_max(m) || T == 1;
+            tab.pend[k] = {st.gp_h, st.gp_gate, st.gp_beta, st.gp_n, write ? 1 : 0};
+            if (write) st.gp_n = 0;
+        }
         st.rec_row = rows;
         rows += T;
     }

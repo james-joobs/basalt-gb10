@@ -1,3 +1,4 @@
+# Modified by the basalt-gb10 contributors.
 """The engine's slots: releasing one when its request is done, the batch's bookkeeping, holds, and picking a slot."""
 from __future__ import annotations
 
@@ -212,6 +213,8 @@ class EngineSlots:
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
+            if self.waiting == 1 or self.waiting == self.batch - 1:
+                self.slot_cv.notify_all()
         beat = time.monotonic()
         acquired = False
         try:

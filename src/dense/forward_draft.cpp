@@ -1,6 +1,10 @@
+// Modified by the basalt-gb10 contributors.
 // src/dense/forward_draft.cpp - the dense stack's drafter passes: the block drafter's drafts and the MTP drafter's chunk,
 // window, step and batch.
 #include "forward_ops.hpp"
+
+#include <optional>
+#include <type_traits>
 
 namespace basalt::dense {
 
@@ -10,7 +14,7 @@ bool block_draft(Model& m, SessionState& st, int32_t anchor, int64_t pos, int wi
 }
 
 bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchors, const int64_t* pos, const int* widths, int S,
-                       std::string& err, cudaStream_t stream) {
+                       std::string& err, cudaStream_t stream, const int* keep) {
     if (S < 1 || S > m.rows) {
         err = "block drafter: a batch of " + std::to_string(S) + " sessions";
         return false;
@@ -52,7 +56,8 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     cudaMemcpyAsync(b.tok, tok, (size_t) R * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     cudaMemcpyAsync(b.bpos, p3, (size_t) R * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const bool use_tree0 = S == 1 && bd.sel_u_scale != nullptr && sts[0]->dtree != nullptr && sts[0]->dgreedy;
-    const bool can_capture = S == 1 && on_wg(m.w.head.type) && bd.window >= m.o.max_context && sts[0]->dctx_from == 0 &&
+    const Linear& dhead = m.block_head.w ? m.block_head : m.w.head;   // (its NVFP4 copy has the scored rows alone)
+    const bool can_capture = S == 1 && on_wg(dhead.type) && bd.window >= m.o.max_context && sts[0]->dctx_from == 0 &&
                              widths[0] == bd.block && sts[0]->dtemp == 0.0f;
     if (can_capture) {
         const int32_t first[2] = {(int32_t) pos[0], 0};
@@ -77,15 +82,36 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     // the head over the vocabulary's first rows only (a BPE vocabulary's ids run roughly by frequency): its picks there
     // for a lone block, skip its unused anchor row 0 through the head and selector
     const bool skip0 = S == 1;
-    const int Rh = skip0 ? R - 1 : R;
-    const bool head_wg = on_wg(m.w.head.type);
-    if (!head_wg && skip0) {
+    // several blocks whose later drafts nobody reads (`keep`): the read rows side by side in b.tmp, the head on those alone
+    uint16_t* const picked = reinterpret_cast<uint16_t*>(b.tmp);   // BF16 rows as b.x
+    static_assert(std::is_same_v<decltype(+b.x), uint16_t*>);
+    const bool trim = keep != nullptr && !skip0 && bd.sel_u_scale == nullptr;
+    int hr[kBatch + 1] = {};
+    std::optional<kernels::PdlScope> after_copy;
+    if (trim) {
+        for (int k = 0; k < S; ++k) hr[k + 1] = hr[k] + std::clamp(keep[k], 1, widths[k] - 1);
+        bool even = true;
+        for (int k = 1; k < S; ++k) even = even && widths[k] == widths[0] && hr[k + 1] - hr[k] == hr[1];
+        const size_t row = (size_t) H * sizeof(uint16_t);
+        if (even) {
+            cudaMemcpy2DAsync(picked, hr[1] * row, b.x + (size_t) H, widths[0] * row, hr[1] * row, (size_t) S, cudaMemcpyDeviceToDevice, s);
+        } else {
+            for (int k = 0; k < S; ++k)
+                cudaMemcpyAsync(picked + (size_t) hr[k] * H, b.x + (size_t) (r0[k] + 1) * H, (hr[k + 1] - hr[k]) * row, cudaMemcpyDeviceToDevice, s);
+        }
+        after_copy.emplace(true, true);   // the next launch follows a copy
+    }
+    const int Rh = trim ? hr[S] : skip0 ? R - 1 : R;
+    const bool head_wg = on_wg(dhead.type);
+    if (!head_wg && (skip0 || trim)) {
         const int32_t hb[2] = {0, Rh};
         cudaMemcpyAsync(b.bounds, hb, sizeof hb, cudaMemcpyHostToDevice, s);
     }
     const int64_t nv = draft_vocab(m);
-    const void* hq = wnorm(m, skip0 ? b.x + (size_t) H : b.x, bd.norm, head_wg ? nullptr : b.xn, m.w.head.type, H, Rh, bd.eps, s);
-    if (nv < g.n_vocab) {
+    const void* hq = wnorm(m, trim ? picked : skip0 ? b.x + (size_t) H : b.x, bd.norm, head_wg ? nullptr : b.xn, dhead.type, H, Rh, bd.eps, s);
+    if (m.block_head.w) {
+        prod(m, dhead, hq, b.hl, Rh, s);
+    } else if (nv < g.n_vocab) {
         const Linear& hd = m.w.head;   // its first nv rows: F8 rows (and their scales) lead; planes keep the whole scale plane
         wg::Call c = wcall(hd);
         c.m[0] = wmat(hd, b.hl);
@@ -105,8 +131,8 @@ bool block_draft_batch(Model& m, SessionState* const* sts, const int32_t* anchor
     }
     for (int k = 0; k < S; ++k) {
         const size_t q0 = (size_t) r0[k];
-        const size_t h0 = skip0 ? 0 : q0 + 1;
-        const int B = widths[k];
+        const size_t h0 = trim ? (size_t) hr[k] : skip0 ? 0 : q0 + 1;
+        const int B = trim ? hr[k + 1] - hr[k] + 1 : widths[k];
         if (bd.sel_u_scale != nullptr && sts[k]->dtree != nullptr && sts[k]->dgreedy) {
             kernels::row_logprobs(b.hl + h0 * (size_t) nv, B - 1, nv, b.tok + q0 + 1, bd.top_k, b.blp, b.lp_scratch, s);
             kernels::candidate_tree(b.blp, kernels::kLogprobStride, bd.top_k, b.bsel + h0 * (size_t) bd.rank, bd.pred,

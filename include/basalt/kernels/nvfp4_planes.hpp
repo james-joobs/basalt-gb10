@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // include/basalt/kernels/nvfp4_planes.hpp - NVFP4 matrices in planes, the pack's tensor type 45 (NVFP4_PLANES): the layout
 // the dense stack's prompt and decode products read (TMA tiles in prompt chunks, 16-byte loads in decode windows). It is
 // NInfer / Infernix's block_scale_k16_m128x4 layout minus its FP32 word: the matrix's FP32 scale stays a separate
@@ -57,5 +58,15 @@ void to_bf16(const void* planes, int64_t rows, int64_t K, uint16_t* out, void* s
 
 /// The ggml NVFP4 blocks of a plane matrix, for products that read blocks (distinct buffers, `bytes` each).
 void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* stream);
+
+/// Code tiles: the codes of every 128-row line reordered in place so that each box of 128 rows x 128 bytes (256 values) is
+/// one run of 16 KiB, box after box along K (byte b of row r at (r / 128) * 64 K + (b / 128) * 16384 + (r % 128) * 128 +
+/// b % 128); the scales stay where they are.  The window gemm and prefill::fp4_dense stream such boxes, so memory sees one
+/// sequential run a block in place of 128 rows' pieces.  Only those two read tiled codes: they look the matrix up here.
+/// `tmp`: rows * K / 2 bytes.  K a multiple of 256.
+void tile_codes(void* planes, int64_t rows, int64_t K, void* tmp, void* stream);
+bool codes_tiled(const void* planes);
+/// Before a tiled matrix's memory is freed or rewritten.
+void forget_tiled(const void* planes);
 
 }  // namespace basalt::kernels::nvfp4p

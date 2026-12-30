@@ -1,5 +1,7 @@
+// Modified by the basalt-gb10 contributors.
 // src/dense/session_decode.cpp - a dense session's decode windows (its own and a batch's), their settle, and the sampling
 // calls on a window's rows.
+#include <cstdlib>
 #include "session_internal.hpp"
 
 namespace basalt::dense {
@@ -168,9 +170,10 @@ Result Session::decode_window(const model::DecodeRequest& r) {
 }
 
 // the dense stack's products are compute-bound past a few rows: from kOneRowSlots slots a round takes one row a slot
-// (no drafts, and a one-row window writes its state in place, so no state commit either)
+// (no drafts, and a one-row window writes its state in place, so no state commit either); where memory is what a round waits
+// for, its tokens per read of the weights decide, and they go on drafting
 int Session::round_rows(int slots) const {
-    if (g_.moe_experts == 0) return slots >= kOneRowSlots ? slots : kRoundRows;
+    if (g_.moe_experts == 0 && !shared_memory_batches(m_)) return slots >= kOneRowSlots ? slots : kRoundRows;
     return std::min(m_.rows, std::max(kRoundRows, 2 * slots));   // past 32 slots two rows a slot (a draft each)
 }
 
@@ -265,7 +268,8 @@ void Session::batch_take(const model::BatchView& v, int i) {
         cudaMemcpyAsync(st_.dacc, b.dacc + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     if (st_.hid)
         cudaMemcpyAsync(st_.hid, b.xn + row * H, T * H * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
-    cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
+    if (!(r.transient_logits && !r.logits && prompt_fold_window() > 1))
+        cudaMemcpyAsync(st_.logits, b.hl + row * g_.n_vocab, T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToDevice, v.stream);
     pend_pos_ = r.pos;
     pend_T_ = r.n_tokens;
     if (r.logits) cudaMemcpyAsync(r.logits, st_.logits + (size_t) (r.n_tokens - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -274,7 +278,14 @@ void Session::batch_take(const model::BatchView& v, int i) {
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
     const model::DecodeRequest& r = v.reqs[i];
     const int T = r.n_tokens;
-    draw(T, v.stream);
+    if (r.transient_logits && !r.logits && prompt_fold_window() > 1) {
+        // Sample from the live batch before the next window reuses its storage.
+        const size_t offset = (size_t) v.w.segs[i].row0 * g_.n_vocab;
+        kernels::sample_tokens(m_.ws.hl + offset, T, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr,
+                               history_len_, sampling_, st_.picks, v.stream);
+    } else {
+        draw(T, v.stream);
+    }
     cudaMemcpyAsync(h_picks_, st_.picks, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, v.stream);
     if (batch_use_tree_) {
         batch_use_tree_ = false;
@@ -429,15 +440,103 @@ bool Session::join_commit() {
 // The rows a window keeps go into its session's recurrent state as soon as they are known: they wait for it in the window
 // scratch, where the next window of any session writes its own.
 Result Session::decode_kept(model::ModelSession* const* sessions, const int* kept, int n) {
+    std::vector<Session*> late;   // sessions whose rows wait for a later window
+    std::vector<int> late_n;
+    const int room = n > 1 && !m_.split && m_.n_gdn > 0 ? gdn_defer_rows_max(m_) : 0;
     for (int i = 0; i < n; ++i) {
         Session* s = dynamic_cast<Session*>(sessions[i]);
         if (!s || &s->m_ != &m_) return fail(m_.o.arch + ": the rows of a session of another model");
         if (s->pend_T_ == 0 || s->committed_ >= 0) continue;   // no window since the last commit
         if (kept[i] < 0 || kept[i] > s->pend_T_) return fail(m_.o.arch + ": a window does not hold the rows it keeps");
+        if (kept[i] > 0 && s->st_.gp_n + kept[i] <= room && !s->st_.alt_ready && !(s->st_.state_written && kept[i] != 1) && s->pending_buffers()) {
+            late.push_back(s);
+            late_n.push_back(kept[i]);
+            s->committed_ = kept[i];
+            continue;
+        }
         if (Result r = s->commit_rows(kept[i], s->pend_T_); !r.ok()) return r;
         s->committed_ = kept[i];
     }
+    if (!late.empty()) return defer_rows(late.data(), late_n.data(), (int) late.size());
     return {};
+}
+
+bool Session::pending_buffers() {
+    if (st_.gp_h) return true;
+    const size_t rows = (size_t) m_.n_gdn * kernels::kPendRows, C = (size_t) g_.conv_channels(), HV = (size_t) g_.gdn_v_heads;
+    void* v = nullptr;
+    if (cudaMalloc(&v, rows * (C + 2 * HV) * sizeof(float)) != cudaSuccess) {   // no room: these rows are committed at once
+        cudaGetLastError();
+        return false;
+    }
+    owned_.emplace_back(v);
+    st_.gp_h = (float*) v;
+    st_.gp_gate = st_.gp_h + rows * C;
+    st_.gp_beta = st_.gp_gate + rows * HV;
+    return true;
+}
+
+Result Session::defer_rows(Session* const* ss, const int* kept, int n) {
+    const cudaStream_t s = ss[0]->st_.side;
+    const WindowScratch& b = m_.ws;
+    const size_t C = (size_t) g_.conv_channels(), HV = (size_t) g_.gdn_v_heads;
+    std::vector<kernels::SegDefer> t((size_t) n);
+    for (int i = 0; i < n; ++i) {
+        SessionState& st = ss[i]->st_;
+        cudaEventRecord(st.fork, st.stream);
+        cudaStreamWaitEvent(s, st.fork, 0);
+        const size_t r = (size_t) st.rec_row, p = (size_t) st.gp_n;
+        kernels::SegDefer& d = t[(size_t) i];
+        d.state = st.gdn;
+        d.qkv = b.rec_qkv + r * C;
+        d.n = kept[i];
+        if (!st.state_written) {   // (a one-row segment's state already holds its row)
+            d.src_h = b.rec_h + r * C;
+            d.src_gate = b.rec_gate + r * HV;
+            d.src_beta = b.rec_beta + r * HV;
+            d.h = st.gp_h + p * C;
+            d.gate = st.gp_gate + p * HV;
+            d.beta = st.gp_beta + p * HV;
+            st.gp_n += kept[i];
+        }
+        st.state_written = false;
+    }
+    cudaMemcpyAsync(b.btab->defer, t.data(), t.size() * sizeof t[0], cudaMemcpyHostToDevice, s);
+    kernels::gdn_defer_rows(b.btab->defer, n, m_.n_gdn, ss[0]->st_.gdn_floats, m_.rows, (int) C, g_.gdn_k_heads, (int) HV, s);
+    for (int i = 0; i < n; ++i) {
+        cudaEventRecord(ss[i]->st_.join, s);
+        ss[i]->commit_pending_ = true;
+    }
+    if (m_.commit_n < m_.commit_ev.size()) cudaEventRecord(m_.commit_ev[m_.commit_n++], s);
+    else cudaStreamSynchronize(s);
+    return cudaGetLastError() == cudaSuccess ? Result{} : fail(m_.o.arch + ": keeping a window's rows failed");
+}
+
+void Session::fold_pending() {
+    if (st_.gp_n == 0) return;
+    const int n = st_.gp_n;
+    st_.gp_n = 0;
+    join_commit();   // the rows' copy, and what the session's stream has read
+    cudaEventRecord(st_.fork, st_.stream);
+    cudaStreamWaitEvent(st_.side, st_.fork, 0);
+    cudaMemcpyAsync(st_.n_keep + 1, &n, sizeof(int32_t), cudaMemcpyHostToDevice, st_.side);
+    kernels::GdnCommitLayers a;
+    a.state = st_.gdn;
+    a.h = st_.gp_h;
+    a.gate = st_.gp_gate;
+    a.beta = st_.gp_beta;
+    a.C = g_.conv_channels();
+    a.h_k = g_.gdn_k_heads;
+    a.h_v = g_.gdn_v_heads;
+    a.state_stride = st_.gdn_floats;
+    a.h_stride = (size_t) kernels::kPendRows * a.C;
+    a.gb_stride = (size_t) kernels::kPendRows * a.h_v;
+    a.n_layers = m_.n_gdn;
+    a.n_keep = st_.n_keep + 1;
+    a.state_only = 1;
+    kernels::gdn_commit_layers(a, st_.side, 64, n);
+    cudaEventRecord(st_.join, st_.side);
+    commit_pending_ = true;
 }
 
 // `defer`: the commit's join is left to the caller (join_commit), which queues work beside it first
@@ -446,6 +545,7 @@ Result Session::settle(int64_t pos, bool defer) {
         if (!join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");   // after decode_kept's commit
         pend_T_ = 0;
         committed_ = -1;
+        st_.gp_n = 0;
         st_.rope_delta = 0;
         st_.tail_cell = -1;
         st_.tail_pos3[0] = st_.tail_pos3[1] = st_.tail_pos3[2] = 0;
@@ -470,6 +570,7 @@ Result Session::settle(int64_t pos, bool defer) {
     }
     if (pend_T_ == 0) {
         st_.alt_ready = false;
+        if (!defer) fold_pending();
         if (!defer && !join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
         if (!each_later_card([&](Model&, SessionState& ss, int) { ss.alt_ready = false; }))
             return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
@@ -483,11 +584,13 @@ Result Session::settle(int64_t pos, bool defer) {
         return fail(m_.o.arch + ": position " + std::to_string((long long) pos) + " is not reachable from the last window");
     if (committed < 0)
         if (Result r = commit_rows((int) n, T); !r.ok()) return r;
+    if (!defer) fold_pending();   // the caller reads the state itself
     wide_ = n >= std::max(2, m_.w.dflash.block - 2);
     if (commit_pending_ && !defer && !join_commit()) return fail(m_.o.arch + ": a layer split runs on at most 8 cards");
     if (block_ && n > 0) {   // the kept rows become the block drafter's context
         std::string err;
-        if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return fail(err);
+        if (ctx_out_ != nullptr) *ctx_out_ = {&st_, (int) n, pend_pos_, false};   // the batched settle runs it for several sessions
+        else if (!block_ctx_window(m_, st_, (int) n, pend_pos_, err)) return fail(err);
     }
     if (drafter_ && n > 0 && hist_out_ != nullptr) {   // the batched settle runs the history for several sessions at once
         *hist_out_ = {&st_, (int) n, pend_pos_, st_.tail_cell == pend_pos_ - 1};
@@ -512,6 +615,7 @@ Result Session::settle(int64_t pos, bool defer) {
 
 // The first n of the last window's T rows into the recurrent state, on the side streams (join_commit joins them).
 Result Session::commit_rows(int n, int T) {
+    fold_pending();   // the rows before these first
     // a one-row window wrote the state after the row into the other buffer; keeping the row swaps it in
     const bool keep_row = T == 1 && n == 1;
     const auto take_row = [&](SessionState& s) {

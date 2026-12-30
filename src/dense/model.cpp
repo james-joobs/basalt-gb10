@@ -1,7 +1,9 @@
+// Modified by the basalt-gb10 contributors.
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/core/vmm.hpp"
@@ -178,8 +180,45 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
 
 }  // namespace
 
+namespace {
+// On a GPU that shares the host's memory every NVFP4 matrix goes into code tiles (nvfp4p::tile_codes) once its weights have
+// landed: the products then read one run of memory a block, at the memory's streaming speed.  The same values and sums.
+bool tile_weights(Model& m, std::string& err) {
+    const char* e = std::getenv("BASALT_TILED");   // 0: the pack's layout
+    if (!shared_memory_batches(m) || (e != nullptr && e[0] == '0')) return true;
+    std::vector<const Linear*> ls;
+    const auto add = [&](const Linear& l) {
+        if (l.w && l.type == kTypeNvfp4Planes && l.cols % 256 == 0 && kernels::nvfp4p::fits(l.rows, l.cols) &&
+            std::none_of(ls.begin(), ls.end(), [&](const Linear* o) { return o->w == l.w; }))
+            ls.push_back(&l);
+    };
+    for (const Layer& L : m.w.layers)
+        for (const Linear* l : {&L.qkv, &L.z, &L.out, &L.q, &L.k, &L.v, &L.o, &L.gate, &L.up, &L.down}) add(*l);
+    for (const BlockDrafter::Layer& D : m.bd_dec.layers)
+        for (const Linear* l : {&D.gate, &D.up, &D.down, &D.q, &D.o, &D.k, &D.v}) add(*l);
+    add(m.block_head);
+    size_t n = 0;
+    for (const Linear* l : ls) n = std::max(n, kernels::nvfp4p::scale_offset(l->rows, l->cols));
+    if (n == 0) return true;
+    void* tmp = nullptr;
+    if (cudaMalloc(&tmp, n) != cudaSuccess) {
+        err = m.o.arch + ": out of device memory for tiling the weights";
+        return false;
+    }
+    for (const Linear* l : ls) {
+        kernels::nvfp4p::tile_codes(const_cast<void*>((const void*) l->w), l->rows, l->cols, tmp, nullptr);
+        m.tiled.push_back(l->w);
+    }
+    const bool ok = cudaDeviceSynchronize() == cudaSuccess;
+    cudaFree(tmp);
+    if (!ok) err = m.o.arch + ": tiling the weights failed";
+    basalt::log::info("dense", "%zu NVFP4 matrices in code tiles", ls.size());
+    return ok;
+}
+}  // namespace
+
 bool attach_drafter(Model& m, std::string& err) {
-    if (m.drafter_steps.empty()) return true;
+    if (m.drafter_steps.empty()) return tile_weights(m, err);
     void* tmp = nullptr;
     bool ok = m.drafter_tmp == 0 || cudaMalloc(&tmp, m.drafter_tmp) == cudaSuccess;
     for (const auto& step : m.drafter_steps) ok = ok && step(tmp);
@@ -189,7 +228,7 @@ bool attach_drafter(Model& m, std::string& err) {
         err = m.o.arch + ": laying out the block drafter for decode windows failed";
         return false;
     }
-    return true;
+    return tile_weights(m, err);
 }
 
 namespace {
@@ -277,6 +316,7 @@ Model::~Model() {
     if (stage_side) cudaStreamDestroy(stage_side);
     if (stage_free) cudaEventDestroy(stage_free);
     if (stage_ready) cudaEventDestroy(stage_ready);
+    for (const void* p : tiled) kernels::nvfp4p::forget_tiled(p);
     for (void* p : owned) cudaFree(p);
     vision_detach();
     if (ws_done) cudaEventDestroy(ws_done);
@@ -600,6 +640,7 @@ bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
 ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::string& err) {
     ModelPtr m(new Model());
     cudaGetDevice(&m->dev);
+    m->integrated = core::device_is_integrated(m->dev);
     m->home = m->dev;
     m->g = g;
     m->w = w;

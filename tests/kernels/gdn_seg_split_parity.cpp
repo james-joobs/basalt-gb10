@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // tests/kernels/gdn_seg_split_parity.cpp - dec_gdn_gates, then dec_gdn_rec_seg_split (split kernel per segment, then
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
 // segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, the
@@ -7,7 +8,10 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -160,6 +164,109 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     }
 }
 
+// A window that replays pending rows itself against one whose state had them committed first: outputs and the written
+// state bitwise, and gdn_defer_rows against gdn_commit_layers' conv history.  `pend`: pending rows per segment.
+void run_pending(const Geo& g, const std::vector<int>& seg, const std::vector<int>& pend, bool write) {
+    const int SS = 128, C = 2 * g.h_k * SS + g.h_v * SS, VD = g.h_v * SS, E = g.n_embd, L = 2;
+    int rows = 0, max_n = 0;
+    for (int n : seg) { rows += n; max_n = std::max(max_n, n); }
+    const size_t sf = (size_t) SS * g.h_v * SS + (size_t) C * 3, pr = (size_t) L * kPendRows;
+    std::vector<SegRow> first[2];
+    std::vector<SegPend> pt;
+    std::vector<SegDefer> df;
+    std::vector<void*> mem;
+    const auto keep = [&](auto* p) { mem.push_back((void*) p); return p; };
+    for (size_t k = 0, r0 = 0; k < seg.size(); r0 += seg[k++]) {
+        const std::vector<float> st = randn(L * sf, 0.05f);
+        float* s0 = keep(up(st));
+        float* s1 = keep(up(st));
+        // the source window's rows, then their two ways into the state
+        float *sh = keep(up(randn(pr * C, 0.1f))), *sq = keep(up(randn(pr * C, 1.f)));
+        std::vector<float> hg = randn(pr * g.h_v, 0.05f), hb = randn(pr * g.h_v, 0.3f);
+        for (float& v : hg) v = -std::fabs(v);
+        for (float& v : hb) v = std::fabs(v);
+        float *sg = keep(up(hg)), *sb = keep(up(hb));
+        float *ph = keep((float*) zeros(pr * C * 4)), *pg = keep((float*) zeros(pr * g.h_v * 4)), *pb = keep((float*) zeros(pr * g.h_v * 4));
+        int32_t* nk = keep(up(std::vector<int32_t>{pend[k]}));
+        GdnCommitLayers c;
+        c.state = s0; c.h = sh; c.qkv = sq; c.gate = sg; c.beta = sb;
+        c.state_stride = sf; c.h_stride = (size_t) kPendRows * C; c.gb_stride = (size_t) kPendRows * g.h_v;
+        c.C = C; c.h_k = g.h_k; c.h_v = g.h_v; c.n_layers = L; c.n_keep = nk;
+        gdn_commit_layers(c, S0, 32, std::max(1, pend[k]));
+        const int a = pend[k] / 2;   // put aside in two parts, as two windows would
+        SegDefer d;
+        d.state = s1; d.qkv = sq; d.src_h = sh; d.src_gate = sg; d.src_beta = sb; d.h = ph; d.gate = pg; d.beta = pb; d.n = a;
+        SegDefer e = d;
+        e.qkv += (size_t) a * C; e.src_h += (size_t) a * C; e.src_gate += (size_t) a * g.h_v; e.src_beta += (size_t) a * g.h_v;
+        e.h += (size_t) a * C; e.gate += (size_t) a * g.h_v; e.beta += (size_t) a * g.h_v; e.n = pend[k] - a;
+        df.push_back(d);
+        df.push_back(e);
+        first[0].push_back(SegRow{s0, (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0, nullptr});
+        first[1].push_back(SegRow{s1, (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0, nullptr});
+        pt.push_back(SegPend{ph, pg, pb, pend[k], write ? 1 : 0});
+    }
+    for (int part = 0; part < 2; ++part) {
+        std::vector<SegDefer> one;
+        for (size_t k = 0; k < seg.size(); ++k) one.push_back(df[2 * k + part]);
+        gdn_defer_rows(keep(up(one)), (int) one.size(), L, sf, kPendRows, C, g.h_k, g.h_v, S0);
+    }
+    const SegPend* d_pend = keep(up(pt));
+    DecRecArgs a;
+    a.qkv = keep(up(randn((size_t) rows * C, 1.f)));
+    a.conv_w = keep(up(randn((size_t) C * 4, 0.5f)));
+    a.x = keep(up(randn((size_t) rows * E, 1.f)));
+    a.w_alpha = keep(up(randbf((size_t) g.h_v * E, 0.02f)));
+    a.w_beta = keep(up(randbf((size_t) g.h_v * E, 0.02f)));
+    a.dt = keep(up(randn(g.h_v, 0.5f)));
+    a.ssm_a = keep(up(randn(g.h_v, 0.5f)));
+    a.z = keep(up(randn((size_t) rows * VD, 1.f)));
+    a.gamma = keep(up(randn(SS, 1.f)));
+    a.C = C; a.n_embd = E; a.h_k = g.h_k; a.h_v = g.h_v; a.eps = 1e-6f; a.gate_act = GdnGate::Silu;
+    a.single_in_place = true;
+    float* gates = keep((float*) zeros((size_t) 2 * rows * g.h_v * 4));
+    dec_gdn_gates(a, rows, gates, S0);
+    const size_t yq_bytes = (size_t) rows * (VD / 32) * 36;
+    bool ok = true;
+    for (int l = 0; l < L; ++l) {
+        float* y[2];
+        void* yq[2];
+        for (int p = 0; p < 2; ++p) {
+            DecRecArgs b = a;
+            b.h = keep((float*) zeros((size_t) rows * C * 4));
+            b.gate = keep((float*) zeros((size_t) rows * g.h_v * 4));
+            b.beta = keep((float*) zeros((size_t) rows * g.h_v * 4));
+            b.y = b.o = y[p] = keep((float*) zeros((size_t) rows * VD * 4));
+            b.yq = yq[p] = keep(zeros(yq_bytes));
+            dec_gdn_rec_seg_split(b, keep(up(first[p])), (size_t) l * sf, (int) seg.size(), max_n, rows, S0, nullptr, 0, 0, gates,
+                                  p ? d_pend : nullptr, (size_t) l * kPendRows * C, (size_t) l * kPendRows * g.h_v);
+        }
+        ok = same("y", y[0], y[1], (size_t) rows * VD * 4) && ok;
+        ok = same("yq", yq[0], yq[1], yq_bytes) && ok;
+    }
+    for (size_t k = 0; k < seg.size(); ++k) {
+        for (int l = 0; l < L; ++l) {
+            const size_t at = (size_t) l * sf, hist = (size_t) SS * g.h_v * SS;
+            if (write || seg[k] == 1) ok = same("state", first[0][k].gdn + at, first[1][k].gdn + at, hist * 4) && ok;
+            ok = same("conv history", first[0][k].gdn + at + hist, first[1][k].gdn + at + hist, (size_t) C * 3 * 4) && ok;
+        }
+        if (!write && seg[k] != 1) {   // the fold every other reader runs
+            GdnCommitLayers c;
+            c.state = first[1][k].gdn; c.h = pt[k].h; c.gate = pt[k].gate; c.beta = pt[k].beta;
+            c.state_stride = sf; c.h_stride = (size_t) kPendRows * C; c.gb_stride = (size_t) kPendRows * g.h_v;
+            c.C = C; c.h_k = g.h_k; c.h_v = g.h_v; c.n_layers = L; c.state_only = 1;
+            c.n_keep = keep(up(std::vector<int32_t>{pend[k]}));
+            gdn_commit_layers(c, S0, 64, std::max(1, pend[k]));
+            ok = same("folded state", first[0][k].gdn, first[1][k].gdn, L * sf * 4) && ok;
+        }
+    }
+    std::printf("n_embd %d pending", E);
+    for (size_t k = 0; k < seg.size(); ++k) std::printf(" %d+%d", pend[k], seg[k]);
+    std::printf("%s: %s\n", write ? ", written" : "", ok ? "bitwise" : "FAIL");
+    if (!ok) ++fails;
+    cudaStreamSynchronize(S0);
+    for (void* p : mem) cudaFree(p);
+}
+
 }  // namespace
 
 int main() {
@@ -174,6 +281,12 @@ int main() {
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
     for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true, true);
     run(small, {8, 5, 3}, false, GdnGate::Sigmoid, false, true);
+    for (const Geo& g : {big, small})
+        for (const bool w : {false, true}) {
+            run_pending(g, {3, 5}, {4, 7}, w);
+            run_pending(g, {2, 4, 3, 1}, {0, 16, 9, 5}, w);
+            run_pending(g, {9, 7}, {1, 12}, w);
+        }
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;
 }

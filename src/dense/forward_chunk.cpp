@@ -1,3 +1,4 @@
+// Modified by the basalt-gb10 contributors.
 // src/dense/forward_chunk.cpp - a prompt chunk of the dense stack: its start, its layers, its finish, and the block
 // drafter's context from a chunk and from a window.
 #include "forward_ops.hpp"
@@ -213,6 +214,51 @@ bool block_ctx_window(Model& m, SessionState& st, int n, int64_t pos, std::strin
         } else {
             if (graph) cudaGraphDestroy(graph);
             ge = nullptr;
+        }
+    }
+    if (m.ws_done) cudaEventRecord(m.ws_done, s);
+    return cuda_ok("block drafter context", err);
+}
+
+bool block_ctx_batch(Model& m, const MtpHist* hs, int S, cudaStream_t s, std::string& err) {
+    const BlockDrafter& bd = m.bd_dec;
+    WindowScratch& b = m.ws;
+    const int H = m.g.n_embd;
+    int R = 0;
+    for (int k = 0; k < S; ++k) {
+        if (hs[k].n <= 0 || hs[k].n > kWindow || R + hs[k].n > m.rows) {
+            err = "block drafter context: invalid batch rows";
+            return false;
+        }
+        R += hs[k].n;
+    }
+    if (R == 0) return true;
+    if (m.ws_done) cudaStreamWaitEvent(s, m.ws_done, 0);
+    const int32_t bounds[2] = {0, R};
+    cudaMemcpyAsync(b.bounds, bounds, sizeof bounds, cudaMemcpyHostToDevice, s);
+    std::vector<int32_t> p3((size_t) R * 3);
+    for (int k = 0, r = 0; k < S; r += hs[k++].n) {
+        for (int t = 0; t < hs[k].n; ++t)
+            for (int a = 0; a < 3; ++a) p3[(size_t) (r + t) * 3 + a] = (int32_t) (hs[k].pos + t);
+        cudaMemcpyAsync(b.tmp + (size_t) r * H, hs[k].st->dacc, (size_t) hs[k].n * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    }
+    cudaMemcpyAsync(b.bpos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+    bool all_wg = on_wg(bd.layers[0].k.type);
+    for (const BlockDrafter::Layer& D : bd.layers)
+        all_wg = all_wg && D.k.type == bd.layers[0].k.type && D.v.type == bd.layers[0].k.type;
+    {
+        kernels::PdlScope pdl(true, true);
+        const void* xq = wnorm(m, b.tmp, bd.hidden_norm, all_wg ? nullptr : b.xn, bd.layers[0].k.type, H, R, bd.eps, s);
+        BlockOps ops{m, bd, s};
+        ops.kx = all_wg ? nullptr : b.xn;
+        const spec::dflash2::Shape sh = block_shape(m, bd);
+        const size_t kv = (size_t) sh.n_kv * sh.head_dim;
+        for (int l = 0; l < (int) bd.layers.size(); ++l) {
+            ops.kv(l, xq, b.bk, b.bv, R);
+            for (int k = 0, r = 0; k < S; r += hs[k++].n)
+                kernels::attn_qk_prepare(nullptr, b.bk + (size_t) r * kv, b.bv + (size_t) r * kv, nullptr, ops.layer(l).k_norm, sh.eps,
+                                         sh.rope, b.bpos + (size_t) r * 3, hs[k].n, 0, sh.n_kv, nullptr, hs[k].st->dk[(size_t) l],
+                                         hs[k].st->dv[(size_t) l], hs[k].pos, s, sh.head_dim, false, hs[k].st->dctx_cap);
         }
     }
     if (m.ws_done) cudaEventRecord(m.ws_done, s);
