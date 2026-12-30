@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="354" viewBox="0 0 900 354" role="img" aria-labelledby="title desc">
+<title id="title">English throughput on one NVIDIA GB10</title>
+<desc id="desc">Historical Basalt v0.11.0 comparison. At sixteen concurrent requests, throughput rose from 140.4 to 229.2 tokens per second.</desc>
+<rect width="900" height="354" rx="14" fill="#0f1926"/>
+<g font-family="system-ui, sans-serif" fill="#e7eff9">
+<text x="28" y="41" font-weight="700" font-size="23">GB10  /  English output tokens per second</text>
+<g font-size="15">
+<rect x="534" y="29" width="14" height="14" rx="3" fill="#91a9c6"/><text x="555" y="41">Basalt baseline</text>
+<rect x="706" y="29" width="14" height="14" rx="3" fill="#50e1bc"/><text x="727" y="41">GB10 batching</text>
+<text x="28" y="74" fill="#aec2da">Qwen3.8-27B   ·   NVFP4   ·   DFlash 2   ·   Historical paired runs</text>
+<text x="28" y="117">1 request</text>
+<rect x="161" y="98" width="69.1" height="12" rx="3" fill="#91a9c6"/><text x="240.1" y="110" fill="#91a9c6">28.8</text>
+<rect x="161" y="115" width="69.1" height="12" rx="3" fill="#50e1bc"/><text x="240.1" y="127" fill="#50e1bc">28.8</text>
+<text x="28" y="160">4 requests</text>
+<rect x="161" y="141" width="217.7" height="12" rx="3" fill="#91a9c6"/><text x="388.7" y="153" fill="#91a9c6">90.7</text>
+<rect x="161" y="158" width="230.4" height="12" rx="3" fill="#50e1bc"/><text x="401.4" y="170" fill="#50e1bc">96.0</text>
+<text x="28" y="203">8 requests</text>
+<rect x="161" y="184" width="327.4" height="12" rx="3" fill="#91a9c6"/><text x="498.4" y="196" fill="#91a9c6">136.4</text>
+<rect x="161" y="201" width="359.0" height="12" rx="3" fill="#50e1bc"/><text x="530.0" y="213" fill="#50e1bc">149.6</text>
+<text x="28" y="246">16 requests</text>
+<rect x="161" y="227" width="337.0" height="12" rx="3" fill="#91a9c6"/><text x="508.0" y="239" fill="#91a9c6">140.4</text>
+<rect x="161" y="244" width="550.1" height="12" rx="3" fill="#50e1bc"/><text x="721.1" y="256" fill="#50e1bc">229.2</text>
+<text x="28" y="289">32 requests</text>
+<rect x="161" y="270" width="470.4" height="12" rx="3" fill="#91a9c6"/><text x="641.4" y="282" fill="#91a9c6">196.0</text>
+<rect x="161" y="287" width="628.1" height="12" rx="3" fill="#50e1bc"/><text x="799.1" y="299" fill="#50e1bc">261.7</text>
+<text x="28" y="333" fill="#aec2da">Two runs per setting through 16 requests. One run at 32. Same binary, GB10 batching off vs on.</text>
+</g></g></svg>
