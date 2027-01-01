@@ -1,6 +1,6 @@
 # Install basalt-gb10 on DGX Spark
 
-[← basalt-gb10](../../README.md) · [한국어](install.ko.md) · [API](../api.md)
+[← basalt-gb10](../../README.md) · [한국어](install.ko.md) · [API](../api.md) · [Docker](docker.md) · [Installer](installer.md) · [Prebuilt archive](binary.md)
 
 Run steps 1–5 in terminal A on the Spark. Use a second session on the same machine for step 6. The examples use Bash and Ubuntu 24.04 on Arm64. Start in a writable directory. Allow space for the 21.15 GB model plus the build, Python environment and download cache.
 
@@ -95,11 +95,11 @@ Check health, discover the model ID and send a non-streaming chat request.
 
 ```sh
 base=http://127.0.0.1:8080
-curl -fsS "$base/health"
+curl -fsS "$base/health" | jq -e '.loaded == true' &&
 model=$(curl -fsS "$base/v1/models" | jq -er '.data[0].id') &&
 jq -n --arg model "$model" '{
   model: $model, stream: false, temperature: 0, reasoning_effort: "none",
-  max_tokens: 64, messages: [{role: "user", content: "What is 17 + 25?"}]
+  max_tokens: 64, messages: [{role: "user", content: "What is 17 + 25? Reply with the number only."}]
 }' | curl -fsS "$base/v1/chat/completions" \
   -H 'Content-Type: application/json' --data-binary @- |
   jq -er '.choices[0].message.content | select(length > 0)'

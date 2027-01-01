@@ -1,6 +1,6 @@
 # DGX Spark에 basalt-gb10 설치하기
 
-[← basalt-gb10](../../README.md) · [English](install.md) · [API](../api.md)
+[← basalt-gb10](../../README.md) · [English](install.md) · [API](../api.md) · [Docker](docker.md) · [설치 스크립트](installer.md) · [사전 빌드 바이너리](binary.md)
 
 Spark에서 터미널 A를 열어 1~5단계를 진행하고, 6단계에서 같은 장비에 터미널 B를 여세요. Ubuntu 24.04 Arm64와 Bash 기준입니다. 쓰기 권한이 있는 디렉터리에서 시작하세요. 모델 파일 21.15GB 외에도 빌드 파일, Python 환경과 다운로드 캐시를 저장할 공간이 필요합니다.
 
@@ -95,11 +95,11 @@ bin/basalt serve models/Qwen3.8-27B-QUASAR-NVFP4.basalt \
 
 ```sh
 base=http://127.0.0.1:8080
-curl -fsS "$base/health"
+curl -fsS "$base/health" | jq -e '.loaded == true' &&
 model=$(curl -fsS "$base/v1/models" | jq -er '.data[0].id') &&
 jq -n --arg model "$model" '{
   model: $model, stream: false, temperature: 0, reasoning_effort: "none",
-  max_tokens: 64, messages: [{role: "user", content: "What is 17 + 25?"}]
+  max_tokens: 64, messages: [{role: "user", content: "What is 17 + 25? Reply with the number only."}]
 }' | curl -fsS "$base/v1/chat/completions" \
   -H 'Content-Type: application/json' --data-binary @- |
   jq -er '.choices[0].message.content | select(length > 0)'

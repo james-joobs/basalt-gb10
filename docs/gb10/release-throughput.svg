@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="390" viewBox="0 0 900 390" role="img" aria-labelledby="title">
+<title id="title">Mean aggregate tokens per second for English and Korean on one GB10</title>
+<rect width="900" height="390" rx="16" fill="#0f1926"/>
+<g font-family="system-ui,sans-serif" fill="#e7eff9">
+<text x="28" y="43" font-size="23" font-weight="700">GB10  /  Aggregate output tokens per second</text>
+<g font-size="15"><rect x="565" y="32" width="12" height="12" fill="#91a9c6"/><text x="585" y="43">Basalt v0.11.0</text>
+<rect x="720" y="32" width="12" height="12" fill="#50e1bc"/><text x="740" y="43">basalt-gb10</text>
+<path d="M450 75V338" stroke="#35516b"/>
+
+<text x="28" y="90" font-size="19" font-weight="700">English</text>
+<text x="28" y="133" fill="#bdcfe4">1×</text>
+<rect x="66" y="110" width="29.1" height="14" rx="3" fill="#91a9c6"/><text x="102.1" y="123" fill="#91a9c6">28.1</text>
+<rect x="66" y="130" width="31.0" height="14" rx="3" fill="#50e1bc"/><text x="104.0" y="143" fill="#50e1bc">29.9</text>
+<text x="28" y="192" fill="#bdcfe4">4×</text>
+<rect x="66" y="169" width="92.7" height="14" rx="3" fill="#91a9c6"/><text x="165.7" y="182" fill="#91a9c6">89.5</text>
+<rect x="66" y="189" width="109.9" height="14" rx="3" fill="#50e1bc"/><text x="182.9" y="202" fill="#50e1bc">106.0</text>
+<text x="28" y="251" fill="#bdcfe4">8×</text>
+<rect x="66" y="228" width="139.7" height="14" rx="3" fill="#91a9c6"/><text x="212.7" y="241" fill="#91a9c6">134.8</text>
+<rect x="66" y="248" width="182.6" height="14" rx="3" fill="#50e1bc"/><text x="255.6" y="261" fill="#50e1bc">176.2</text>
+<text x="28" y="310" fill="#bdcfe4">16×</text>
+<rect x="66" y="287" width="144.2" height="14" rx="3" fill="#91a9c6"/><text x="217.2" y="300" fill="#91a9c6">139.2</text>
+<rect x="66" y="307" width="290.0" height="14" rx="3" fill="#50e1bc"/><text x="363.0" y="320" fill="#50e1bc">279.8</text>
+<text x="474" y="90" font-size="19" font-weight="700">Korean</text>
+<text x="474" y="133" fill="#bdcfe4">1×</text>
+<rect x="512" y="110" width="18.1" height="14" rx="3" fill="#91a9c6"/><text x="537.1" y="123" fill="#91a9c6">17.5</text>
+<rect x="512" y="130" width="19.6" height="14" rx="3" fill="#50e1bc"/><text x="538.6" y="143" fill="#50e1bc">18.9</text>
+<text x="474" y="192" fill="#bdcfe4">4×</text>
+<rect x="512" y="169" width="54.1" height="14" rx="3" fill="#91a9c6"/><text x="573.1" y="182" fill="#91a9c6">52.2</text>
+<rect x="512" y="189" width="67.5" height="14" rx="3" fill="#50e1bc"/><text x="586.5" y="202" fill="#50e1bc">65.1</text>
+<text x="474" y="251" fill="#bdcfe4">8×</text>
+<rect x="512" y="228" width="93.3" height="14" rx="3" fill="#91a9c6"/><text x="612.3" y="241" fill="#91a9c6">90.0</text>
+<rect x="512" y="248" width="125.1" height="14" rx="3" fill="#50e1bc"/><text x="644.1" y="261" fill="#50e1bc">120.7</text>
+<text x="474" y="310" fill="#bdcfe4">16×</text>
+<rect x="512" y="287" width="143.7" height="14" rx="3" fill="#91a9c6"/><text x="662.7" y="300" fill="#91a9c6">138.6</text>
+<rect x="512" y="307" width="206.6" height="14" rx="3" fill="#50e1bc"/><text x="725.6" y="320" fill="#50e1bc">199.4</text>
+<text x="28" y="368" fill="#aec2da">Concurrent requests   ·   Qwen3.8-27B   ·   DFlash 2   ·   200 tokens per request   ·   Two runs per engine</text></g></g></svg>

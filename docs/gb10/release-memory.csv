@@ -1,0 +1,5 @@
+run,engine,available_before_gib,ready_delta_gib,peak_delta_gib,peak_process_pss_gib,logical_kv_pool_gib
+1,basalt,70.39,25.549,29.476,7.518,47.94
+2,basalt-gb10,71.461,26.803,31.932,7.672,47.89
+3,basalt-gb10,71.37,26.892,32.046,7.654,47.51
+4,basalt,71.358,26.211,30.55,7.494,48.42
