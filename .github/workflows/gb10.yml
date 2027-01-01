@@ -1,0 +1,65 @@
+name: GB10 build and tests
+
+on:
+  push:
+    branches: [gb10]
+  pull_request:
+    branches: [gb10]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gb10-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64:
+    name: Arm64 · CUDA 13 · SM 121 · CPU tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      - name: Install the Arm64 CUDA compiler and libraries
+        working-directory: ${{ runner.temp }}
+        run: |
+          test "$(uname -m)" = aarch64
+          curl -fsSLo keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/sbsa/cuda-keyring_1.1-1_all.deb
+          echo '6ea7d2737648936820e85677177957a0f6521b840d98eb0bbae0a4f003fa7249  keyring.deb' | sha256sum --check
+          sudo dpkg -i keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build \
+            cuda-nvcc-13-0 cuda-cuobjdump-13-0 cuda-nvdisasm-13-0 cuda-cudart-dev-13-0 \
+            cuda-crt-13-0 cuda-cccl-13-0 cuda-nvrtc-dev-13-0 libcublas-dev-13-0
+          echo /usr/local/cuda-13.0/lib64 | sudo tee /etc/ld.so.conf.d/cuda-13-0.conf
+          sudo ldconfig
+          echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
+          echo CUDACXX=/usr/local/cuda-13.0/bin/nvcc >> "$GITHUB_ENV"
+
+      - name: Prepare the locked server environment
+        run: |
+          python -m pip install uv==0.12.19
+          uv sync --locked --python 3.12
+
+      - name: Build the Qwen engine and tests
+        run: |
+          nvcc --version
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES=121 -DBASALT_MODELS=qwen35 \
+            -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON \
+            -DPython3_EXECUTABLE="$PWD/.venv/bin/python"
+          cmake --build build --parallel 4
+          test -x bin/basalt
+
+      - name: Run CPU tests
+        run: |
+          ctest --test-dir build -L cpu -LE avx512 -j 4 \
+            --output-on-failure --timeout 300 --no-tests=error
