@@ -6,11 +6,9 @@
 # Build from the repository root:
 #   docker build -t basalt .
 #
-# The host needs an NVIDIA Blackwell GPU (compute capability 12.0) and a driver
-# of the R580 branch or newer. The GPU reaches the container through the NVIDIA
-# container runtime. Building needs no GPU: the engine is compiled for sm_120
-# with no device present, and nothing runs CUDA during the build.
-#
+# For GB10 use docker compose up -d --build (docs/gb10/docker.md).
+# CMake selects sm_121 on Linux Arm64 and sm_120 on x86-64.
+# The host needs the NVIDIA container runtime and a compatible driver.
 # The tree inside the image is a release archive's, with the venv already
 # installed: bin/, serve/, tools/, data/ and .venv/ under one top directory. A
 # binary finds its install root as the directory above itself, and reads the
@@ -31,18 +29,19 @@
 #            Writable by uid 1000.
 #   /models  the .basalt model files, read-only
 
-ARG CUDA_TAG=13.4.3
+ARG CUDA_TAG=13.5.0
 
 # ------------------------------------------------------------------ build stage
-FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
+FROM nvidia/cuda:${CUDA_TAG}-devel-ubuntu24.04 AS builder
 
 # Models built into the image (cmake -DBASALT_MODELS): "all" builds every model; a semicolon list of
 # architecture ids from BASALT_BUILTIN_MODELS (see cmake/models.cmake) builds only those, for hosts that serve a subset.
 ARG BASALT_MODELS=all
+ARG BUILD_JOBS=8
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        ca-certificates cmake git python3 \
+        build-essential ca-certificates cmake git python3 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/basalt
@@ -52,10 +51,10 @@ COPY . /opt/basalt/
 # same path: never on a Python uv would download into the builder's home, which the final stage does not copy.
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS="${BASALT_MODELS}" \
     && UV_PYTHON=/usr/bin/python3 UV_PYTHON_PREFERENCE=only-system UV_PYTHON_DOWNLOADS=never \
-       cmake --build build -j"$(nproc)"
+       cmake --build build -j"$BUILD_JOBS"
 
 # ----------------------------------------------------------------- final stage
-FROM nvcr.io/nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
+FROM nvidia/cuda:${CUDA_TAG}-runtime-ubuntu24.04
 
 # The base already carries cuBLAS, the one CUDA library the engine loads (the
 # CUDA runtime is linked into it). python3 is what the venv's python points at;
@@ -93,7 +92,7 @@ RUN if getent passwd ubuntu >/dev/null; then userdel ubuntu && rm -rf /home/ubun
     && groupadd --gid 1000 basalt \
     && useradd --uid 1000 --gid basalt --home-dir /data --no-create-home --shell /usr/sbin/nologin basalt \
     && mkdir -p /data /models \
-    && chown basalt:basalt /data
+    && chown basalt:basalt /data /models
 
 ENV HOME=/data \
     PYTHONDONTWRITEBYTECODE=1 \

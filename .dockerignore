@@ -1,10 +1,33 @@
-build
-dist
-.venv
-models
-**/__pycache__
+# Build only from a fresh public checkout. Never include Git, local build
+# outputs, env files, credentials, model packs or the rest of the workspace.
+**
+!CMakeLists.txt
+!LICENSE
+!THIRD_PARTY_LICENSES
+!pyproject.toml
+!uv.lock
+!cmake/
+!include/
+!src/
+!data/
+!serve/
+!tools/
+serve/tests/
+**/.*
+**/__pycache__/
 **/*.pyc
-*.basalt
+**/*.pem
+**/*.key
+**/*.log
 **/*.basalt
-**/*.tar.gz
+**/*.safetensors
+**/*.gguf
+**/*.so
+**/*.dll
+**/*.o
+**/*.tar*
 **/*.zip
+**/*credentials*
+**/*secret*
+# CMake reads the minimum CUDA version from this file.
+!.github/workflows/release.yml

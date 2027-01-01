@@ -1,0 +1,102 @@
+# Single GB10. Only the download job can write the model volume.
+services:
+  model:
+    image: basalt-gb10:local
+    pull_policy: build
+    build:
+      context: .
+      args:
+        BASALT_MODELS: qwen35
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - models:/models
+    entrypoint: ["python3", "-c"]
+    command:
+      - |
+        import hashlib, pathlib, urllib.request
+        pack = pathlib.Path("/models/Qwen3.8-27B-QUASAR-NVFP4.basalt")
+        revision = "531b0d26ccfb8d144b46d81a4f6ed295e75098b9"
+        digest = "5ec89e71b4bd461a5abf607825d3cd99e74d2476b8ba087fd690f09a067919ba"
+        if pack.exists():
+            print("Verifying cached pack")
+            with pack.open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() == digest:
+                    print("Cached pack verified")
+                    raise SystemExit(0)
+            raise SystemExit("Cached pack failed SHA-256 verification. See docs/gb10/docker.md.")
+        url = f"https://huggingface.co/jesdga/Qwen3.8-27B-Basalt/resolve/{revision}/{pack.name}"
+        temp = pack.with_suffix(".partial")
+        h = hashlib.sha256()
+        print("Downloading 21.15 GB")
+        with urllib.request.urlopen(url, timeout=120) as response, temp.open("wb") as f:
+            while chunk := response.read(8388608):
+                h.update(chunk)
+                f.write(chunk)
+        if h.hexdigest() != digest:
+            raise SystemExit("Downloaded pack failed SHA-256 verification")
+        temp.replace(pack)
+        print("Pack verified")
+
+  basalt:
+    image: basalt-gb10:local
+    pull_policy: never
+    depends_on:
+      model:
+        condition: service_completed_successfully
+    entrypoint: ["basalt", "serve"]
+    command:
+      - /models/Qwen3.8-27B-QUASAR-NVFP4.basalt
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --health-loading
+      - "503"
+      - --kv
+      - int8
+      - --max-context
+      - "8192"
+      - --max-running
+      - "16"
+    ports: ["127.0.0.1:8080:8080"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    volumes:
+      - models:/models:ro
+      - state:/data
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)"]
+      start_period: 5m
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  webui:
+    profiles: [webui]
+    image: ghcr.io/open-webui/open-webui:v0.14.3
+    depends_on:
+      basalt:
+        condition: service_healthy
+    ports: ["127.0.0.1:3000:8080"]
+    environment:
+      ENABLE_OLLAMA_API: "false"
+      OPENAI_API_BASE_URL: http://basalt:8080/v1
+      OPENAI_API_KEY: local-placeholder
+    volumes:
+      - webui:/app/backend/data
+
+volumes:
+  models:
+  state:
+  webui:
