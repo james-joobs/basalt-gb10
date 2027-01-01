@@ -3,6 +3,7 @@ name: GB10 build and tests
 on:
   push:
     branches: [gb10]
+    paths-ignore: ["docs/**", "README.md"]
   pull_request:
     branches: [gb10]
   workflow_dispatch:
@@ -27,6 +28,12 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
+
+      - name: Check GB10 setup and client scripts
+        run: |
+          bash -n tools/gb10_install.sh
+          python -m py_compile tools/gb10_load.py tools/gb10_quality.py
+          python tools/gb10_quality.py --help
 
       - name: Install the Arm64 CUDA compiler and libraries
         working-directory: ${{ runner.temp }}
